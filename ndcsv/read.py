@@ -8,7 +8,8 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
+from itertools import chain
 from typing import Any, TextIO, cast
 
 import pandas as pd
@@ -73,6 +74,12 @@ def read_csv(path_or_buf: str | TextIO, unstack: bool = True) -> DataArray:
     return xa
 
 
+def _csv_rows(buf: TextIO, *, strict: bool = False) -> Iterator[list[str]]:
+    # Excel may place a UTF-8 BOM before the first (possibly quoted) field.
+    first_line = buf.readline().removeprefix("\ufeff")
+    return csv.reader(chain([first_line], buf), strict=strict)
+
+
 def _buf_to_xarray(buf: TextIO) -> DataArray:
     """Step 1 of read_csv().
     Read text buffer object and convert it to a :class:`xarray.DataArray`.
@@ -86,7 +93,7 @@ def _buf_to_xarray(buf: TextIO) -> DataArray:
     - bools and datetimes are in string format
     - Anything inside a MultiIndex has dtype=object
     """
-    reader = csv.reader(buf)
+    reader = _csv_rows(buf)
 
     # Store header rows (only). Won't read the whole file with csv.reader.
     rows: list[list[str]] = []
@@ -94,13 +101,18 @@ def _buf_to_xarray(buf: TextIO) -> DataArray:
     indexes: list = []
     num_index_col = None
     num_header_rows = None
+    series_names: list[str] = []
 
     for row in reader:
+        if not rows:
+            series_names = row
         # Remove empty cells to the right and whitespaces
         # at beginning and end of every cell
         row = [cell.strip() for cell in row]
-        while row[-1] == "":
+        while row and row[-1] == "":
             del row[-1]
+        if not row:
+            raise ValueError("Malformed N-dimensional CSV")
 
         rows.append(row)
 
@@ -157,30 +169,56 @@ def _buf_to_xarray(buf: TextIO) -> DataArray:
     buf.seek(0)
     index_col = 0 if num_index_col == 1 else list(range(num_index_col))
     assert num_header_rows is not None
-    header = list(range(num_header_rows))
+    # A Series header only names the index levels. The value column may not
+    # have a placeholder in the file, so don't let pandas infer index names.
+    width = len(rows[0]) if indexes else num_index_col + 1
+    header = list(range(num_header_rows)) if num_header_rows > 1 else None
+    skiprows = 0 if header else (2 if indexes else 1)
 
-    # If no MultiIndex on columns and it's not a Series, read_csv should not be
-    # passed a header
-    if len(header) == 1 and len(indexes) > 0:
-        df = pd.read_csv(
-            buf,
+    def read_frame(source: TextIO) -> pd.DataFrame:
+        return pd.read_csv(
+            source,
             index_col=index_col,
-            header=None,
+            header=header,
             low_memory=False,
-            skiprows=2,
+            skiprows=skiprows,
             float_precision="high",
         )
+
+    try:
+        df = read_frame(buf)
+    except pd.errors.ParserError as exc:
+        # A later row may have more trailing commas than the first one.
+        try:
+            df = read_frame(_trim_padding(buf, width))
+        except csv.Error:
+            raise exc from None
+
+    actual_width = num_index_col + len(df.columns)
+    if actual_width > width:
+        if header:
+            # Extra fields can shift all the MultiIndex column labels.
+            df = read_frame(_trim_padding(buf, width))
+        else:
+            # Check surplus fields before NA conversion (e.g. literal "NA").
+            buf.seek(0)
+            extra = pd.read_csv(
+                buf,
+                header=None,
+                skiprows=skiprows,
+                na_filter=False,
+                usecols=range(width, actual_width),
+            )
+            if not extra.eq("").all().all():
+                raise ValueError("Unexpected data beyond the NDCSV header")
+            df = df.iloc[:, : width - num_index_col]
+
+    if not indexes:
+        df.index.names = series_names[:num_index_col]
+    elif header is None:
         df.index.names = indexes
         df.columns = columns[num_index_col:]
         df.columns.names = [columns[0]]
-    else:
-        df = pd.read_csv(
-            buf,
-            index_col=index_col,
-            header=header[0] if len(header) == 1 else header,
-            low_memory=False,
-            float_precision="high",
-        )
 
     if len(indexes) == 0:
         # If originally a Series, squeeze empty df dim
@@ -191,6 +229,19 @@ def _buf_to_xarray(buf: TextIO) -> DataArray:
     xa = DataArray(df)
     xa.name = None
     return xa
+
+
+def _trim_padding(buf: TextIO, width: int) -> io.StringIO:
+    """Retry padded files only. Preserve missing values inside the declared width."""
+    buf.seek(0)
+    result = io.StringIO()
+    writer = csv.writer(result)
+    for row in _csv_rows(buf, strict=True):
+        if any(row[width:]):
+            raise ValueError("Unexpected data beyond the NDCSV header")
+        writer.writerow(row[:width])
+    result.seek(0)
+    return result
 
 
 def _coords_format_conversion(xa: DataArray) -> DataArray:
