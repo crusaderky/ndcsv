@@ -18,6 +18,53 @@ def test_malformed_input():
         read_csv(buf)
 
 
+@pytest.mark.parametrize("txt", ["x\nx0,1", "x,\nx0,1,", "x,,\nx0,1,,"])
+def test_series_index_name(txt):
+    expected = xarray.DataArray([1], coords={"x": ["x0"]}, dims=["x"])
+    xarray.testing.assert_identical(read_csv(io.StringIO(txt)), expected)
+
+
+def test_series_preserves_quoted_name_after_bom():
+    a = read_csv(io.StringIO('\ufeff" x, label ",\nx0,1,\n'))
+    assert a.dims == (" x, label ",)
+    assert a.values.tolist() == [1]
+
+
+def test_trailing_commas_with_long_value():
+    value = "a" * 150_000
+    a = read_csv(io.StringIO(f"x,,\nx0,1,\nx1,{value},"))
+    assert a.sel(x="x1").item() == value
+
+
+def test_unclosed_quote():
+    with pytest.raises(pd.errors.ParserError):
+        read_csv(io.StringIO('x,\nx0,1\nx1,"bad'))
+
+
+@pytest.mark.parametrize(
+    "clean,padded",
+    [
+        ("y,y1,y2\nx\nx0,1,2", "y,y1,y2\nx,\nx0,1,2,,"),
+        ("x,\nx0,1\nx1,\n", "x,\nx0,1\nx1,,,\n"),
+        ("a,b,\nA,B,1", "a,b\nA,B,1,"),
+        ('y,y1,y2\nx\nx0,"a,b",', 'y,y1,y2,,\nx,,,,\nx0,"a,b",,,'),
+        ("a,a1,a2\nb,b1,b2\nx,,\nx0,1,2", "a,a1,a2,\nb,b1,b2,\nx,,,\nx0,1,2,"),
+        ("a,a1,a2\nb,b1,b2\nx,,\nx0,1,2", "a,a1,a2\nb,b1,b2\nx,,\nx0,1,2,"),
+    ],
+)
+def test_trailing_commas(clean, padded):
+    expected = read_csv(io.StringIO(clean))
+    xarray.testing.assert_identical(read_csv(io.StringIO(padded)), expected)
+
+
+@pytest.mark.parametrize(
+    "txt", ["y,y1\nx\nx0,1,2", "x,\nx0,1\nx1,2,3", "x,\nx0,1,\nx1,2,NA"]
+)
+def test_unexpected_nonempty_columns(txt):
+    with pytest.raises(ValueError, match="Unexpected data"):
+        read_csv(io.StringIO(txt))
+
+
 @pytest.mark.parametrize("unstack", [True, False])
 def test_coords_dtypes(unstack):
     buf = io.StringIO(
